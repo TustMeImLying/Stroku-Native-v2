@@ -14,7 +14,9 @@
         </Group>
         <Group id="rows" translation="[0, 560]" clippingRect="[0, 0, 1920, 520]">
             <KScrollView id="page" translation="[0, 40]" viewportHeight="480" anchor="0">
-                <Group id="shelves" translation="[176, 0]" />
+                <Group id="shelves" translation="[176, 0]">
+                    <KShelf id="continueShelf" visible="false" />
+                </Group>
             </KScrollView>
         </Group>
         <Timer id="settle" duration="2.5" repeat="false" />

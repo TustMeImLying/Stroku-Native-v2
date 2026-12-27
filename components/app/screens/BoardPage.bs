@@ -32,6 +32,7 @@ sub init()
     m.homePaintPasses = 0
     m.didEnterHomeRows = false
     m.continueIds = ""
+    m.historyFocusRetries = 0
 end sub
 
 sub onFocusChain()
@@ -57,14 +58,15 @@ sub onActive()
     account = m.global.account
     if account <> invalid
         account.observeFieldScoped("library", "onLibrary")
+        account.observeFieldScoped("libraryState", "onLibrary")
         account.observeFieldScoped("profileBoard", "onProfileBoard")
     end if
     if m.global.settings <> invalid
         m.global.settings.observeFieldScoped("prefs", "onLibrary")
     end if
-    ' Row -1: the Continue watching row, pinned above the catalogs and only
-    ' in the tree while it has titles (see renderContinue).
-    m.continue = createShelf(kitTr("board.row.continue"), -1)
+    ' Keep the history shelf attached while profiles and catalogs load.
+    m.continue = m.top.findNode("continueShelf")
+    configureShelf(m.continue, kitTr("board.row.continue"), -1)
     m.profileState = ""
     onProfileBoard()
     renderContinue()
@@ -135,6 +137,11 @@ end sub
 
 function createShelf(title as string, row as integer) as object
     shelf = CreateObject("roSGNode", "KShelf")
+    configureShelf(shelf, title, row)
+    return shelf
+end function
+
+sub configureShelf(shelf as object, title as string, row as integer)
     shelf.title = title
     shelf.viewportWidth = 1920 - 176
     shelf.addField("row", "integer", false)
@@ -143,8 +150,7 @@ function createShelf(title as string, row as integer) as object
     shelf.observeFieldScoped("focusedItem", "onFocusedItem")
     shelf.observeFieldScoped("contextAction", "onContextAction")
     shelf.handlesContext = true
-    return shelf
-end function
+end sub
 
 sub addShelf(i as integer)
     shelf = createShelf(m.rows[i].title, i)
@@ -156,7 +162,7 @@ end sub
 ' order; add-on rows exist only once they answered.
 sub relayout()
     y = 0
-    if m.continue.getParent() <> invalid
+    if m.continue.visible
         m.continue.translation = [0, y]
         y += 470
     end if
@@ -170,33 +176,32 @@ sub relayout()
     m.page.callFunc("updateVisibility", {})
 end sub
 
-' Shows, refreshes, or removes the Continue watching row from the library
-' and the boardContinueWatching setting. The row leaves the tree when empty
-' rather than hiding, so the page height and Up/Down skip it cleanly.
+function continueWatchingEnabled() as boolean
+    if m.global.settings = invalid or m.global.settings.prefs = invalid then return true
+    return m.global.settings.prefs.boardContinueWatching <> "false"
+end function
+
 sub renderContinue()
+    if m.continue = invalid then return
     items = []
     library = {}
-    if m.global.account <> invalid
-        library = m.global.account.library
+    account = m.global.account
+    loadingHistory = false
+    if account <> invalid and account.signedIn
+        library = account.library
+        loadingHistory = account.libraryState = "loading"
+        if continueWatchingEnabled() and not loadingHistory and library <> invalid then items = libraryContinueItems(library, 20)
     end if
-    enabled = true
-    if m.global.settings <> invalid and m.global.settings.prefs <> invalid
-        enabled = m.global.settings.prefs.boardContinueWatching <> "false"
-    end if
-    if enabled and library <> invalid
-        items = libraryContinueItems(library, 20)
-    end if
-    shown = m.continue.getParent() <> invalid
+    shown = m.continue.visible
     if items.count() = 0
-        if not shown
-            return
+        if shown
+            if m.continue.isInFocusChain() then kitFocus(m.watch)
+            m.continue.visible = false
+            m.continue.items = []
+            m.continueIds = ""
+            relayout()
         end if
-        if m.continue.isInFocusChain()
-            kitFocus(m.watch)
-        end if
-        m.shelves.removeChild(m.continue)
-        m.continueIds = ""
-        relayout()
+        if not loadingHistory and m.didEnterHomeRows <> true and m.watch.hasFocus() then scheduleHomePaint()
         return
     end if
     ids = ""
@@ -211,8 +216,9 @@ sub renderContinue()
     end if
     m.continueIds = ids
     if not shown
-        m.shelves.insertChild(m.continue, 0)
+        m.continue.visible = true
         relayout()
+        m.continue.callFunc("refreshViewport", {})
     end if
     if m.hero = invalid
         showHero(items[0])
@@ -447,7 +453,7 @@ sub paintInitialHome()
     relayout()
     firstItem = invalid
     if m.continue <> invalid
-        if m.continue.getParent() <> invalid and m.continue.inView
+        if m.continue.visible and m.continue.inView
             m.continue.callFunc("refreshViewport", {})
         end if
     end if
@@ -464,10 +470,16 @@ sub paintInitialHome()
     ' A blocked/empty first provider must not leave the Home hero blank.
     if firstItem <> invalid and m.hero = invalid then showHero(firstItem)
     if m.homePaintPasses = 1
-        if firstItem <> invalid or (m.continue <> invalid and m.continue.getParent() <> invalid)
+        if firstItem <> invalid or (m.continue <> invalid and m.continue.visible)
             enterInitialHomeRows()
         end if
         print "[home-view] layout ready: shelves=" + StrI(m.shelves.getChildCount()).Trim() + " firstItem=" + (firstItem <> invalid).ToStr()
+    end if
+    if m.homePaintPasses = 1 and m.continue.visible and not m.didEnterHomeRows and m.watch.hasFocus()
+        if m.historyFocusRetries < 5
+            m.historyFocusRetries += 1
+            m.homePaintPasses = 2
+        end if
     end if
     if m.homePaintPasses > 1
         m.homePaintPasses -= 1
@@ -522,6 +534,7 @@ sub onProfileBoard()
     m.didPaintHome = false
     m.homePaintPasses = 0
     m.didEnterHomeRows = false
+    m.historyFocusRetries = 0
     m.paintHome.control = "stop"
     m.page.callFunc("resetViewport", {})
     if state.state = "guest"
@@ -553,14 +566,18 @@ end sub
 sub enterInitialHomeRows()
     if m.didEnterHomeRows = true or not m.top.active or m.top.covered then return
     if not m.watch.hasFocus() then return
-    ' Use the same spatial navigation, composite focus-enter, and scrolling
-    ' path as Down, without injecting a key or moving focus from another view.
-    scene = kitScene()
-    if scene <> invalid
-        moved = scene.callFunc("moveFocus", "down")
-        m.didEnterHomeRows = moved = true
-        print "[home-view] initial row navigation=" + (moved = true).ToStr()
+    account = m.global.account
+    if account <> invalid and account.signedIn and continueWatchingEnabled()
+        if account.libraryState = "loading" then return
     end if
+    scene = kitScene()
+    if scene = invalid then return
+    if m.continue <> invalid and m.continue.visible
+        moved = scene.callFunc("moveFocus", "down", m.continue)
+    else
+        moved = scene.callFunc("moveFocus", "down")
+    end if
+    m.didEnterHomeRows = moved = true
 end sub
 
 sub focusAfterProfile(_args as object)
